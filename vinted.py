@@ -272,7 +272,9 @@ async def region_is_live(session, item_id, span=FRONTIER_CLUSTER):
 
 
 async def _read_catalog_newest(session):
-    """One catalog read → the newest id it contains, or None on any failure. A random
+    """One catalog read → the highest id on its newest page, or None on any failure. The
+    response's first item can be pinned/stale even though the order is newest_first, so use
+    the page maximum. A random
     cache-buster query param makes each read miss any stale CDN-cached snapshot, so the
     frontier search is never seeded from an hours-old catalog page (which would send it
     climbing millions of ids to recover)."""
@@ -283,7 +285,9 @@ async def _read_catalog_newest(session):
         )
         items = r.json().get("items")
         if items:
-            return int(items[0]["id"])
+            ids = [int(item["id"]) for item in items if item.get("id")]
+            if ids:
+                return max(ids)
     except Exception:
         pass
     return None

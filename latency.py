@@ -36,7 +36,7 @@ import time
 from dotenv import load_dotenv
 
 from extractor import RotatingSession, SessionFactory
-from vinted import CATALOG, err, newest_catalog_id, probe, require_proxy
+from vinted import CATALOG, CATALOG_HEADERS, err, newest_catalog_id, probe, require_proxy
 
 load_dotenv()
 
@@ -162,7 +162,10 @@ async def catalog_watch(factory, births, catalog_seen, leads, deadline, done, st
         if ext is None:                       # pool momentarily drained — this read doesn't happen
             return
         try:
-            r = await ext.session.get(f"{CATALOG}&_={int(time.time() * 1000)}", timeout=8)
+            r = await ext.session.get(
+                f"{CATALOG}&_={int(time.time() * 1000)}",
+                headers=CATALOG_HEADERS, timeout=8,
+            )
             items = r.json().get("items", [])
         except Exception:
             items = []
