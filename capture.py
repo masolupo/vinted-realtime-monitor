@@ -48,6 +48,7 @@ ENRICH_SESSIONS = int(os.getenv("ENRICH_SESSIONS", "2"))
 ENRICH_POLL_SECONDS = float(os.getenv("ENRICH_POLL_SECONDS", "2"))
 ENRICH_MAX_ATTEMPTS = int(os.getenv("ENRICH_MAX_ATTEMPTS", "3"))
 ENRICH_RETRY_SECONDS = int(os.getenv("ENRICH_RETRY_SECONDS", "60"))
+BLOCK_COOLDOWN = float(os.getenv("BLOCK_COOLDOWN", "20"))
 ENRICH_ALL = os.getenv("ENRICH_ALL", "0") == "1"
 ENRICH_TITLE_REGEX = os.getenv("ENRICH_TITLE_REGEX", "").strip()
 ENRICH_SAMPLE_MOD = max(0, int(os.getenv("ENRICH_SAMPLE_MOD", "0")))
@@ -125,9 +126,10 @@ def _attempt_outcome(detail):
 async def watch(factory, store, run_id, top, stop_event, deadline, stats):
     """Chase the sampled frontier, writing first-seen rows and all probe attempts."""
     sem = asyncio.Semaphore(max(1, CONCURRENCY))
-    lookahead = max(LOOKAHEAD, SAMPLE_STRIDE * 20)
+    lookahead = LOOKAHEAD
     pending = {}  # id -> [first_enrolled, last_probe, attempts]
     next_block = top // SAMPLE_STRIDE + 1
+    blocked_until = 0.0
 
     async def probe_one(item_id, attempt_no):
         async with sem:
@@ -160,6 +162,9 @@ async def watch(factory, store, run_id, top, stop_event, deadline, stats):
 
     while not stop_event.is_set() and (deadline is None or time.monotonic() < deadline):
         now = time.time()
+        if now < blocked_until:
+            await asyncio.sleep(min(5.0, blocked_until - now))
+            continue
         # Enroll one sampled ID per block. With SAMPLE_STRIDE=1 this is the original
         # contiguous loop. The first sample just above the horizon is allowed when the
         # pending set is empty, so a run of holes cannot stall the whole sampler.
@@ -170,7 +175,7 @@ async def watch(factory, store, run_id, top, stop_event, deadline, stats):
                 continue
             if candidate > top + lookahead and pending:
                 break
-            pending.setdefault(candidate, [now, 0.0, 0])
+            pending.setdefault(candidate, [now, now, 0])
             next_block += 1
             stats.sampled_ids += 1
             if candidate > top + lookahead:
@@ -203,6 +208,10 @@ async def watch(factory, store, run_id, top, stop_event, deadline, stats):
         results = await asyncio.gather(
             *(probe_one(item_id, attempts[item_id]) for item_id in due)
         )
+        blocked_count = sum(1 for result in results if result["outcome"] == "blocked")
+        if blocked_count:
+            blocked_until = max(blocked_until, time.time() + BLOCK_COOLDOWN)
+            log.warning("blocked %d probes; cooling down %.0fs", blocked_count, BLOCK_COOLDOWN)
         await store.record_attempts([
             {
                 "run_id": run_id, "item_id": result["item_id"],
@@ -311,7 +320,7 @@ async def enrichment_loop(store, factory, stop_event, stats):
                 )
             except Exception:
                 pass
-            log.warning("enrichment error: %s", error.__class__.__name__)
+            log.warning("enrichment error: %s: %s", error.__class__.__name__, str(error)[:300])
             await factory.release(ext, "error", "net")
         await asyncio.sleep(0.2)
 
@@ -324,6 +333,7 @@ def _config(top):
         "enrich_sessions": ENRICH_SESSIONS, "domain": DOMAIN, "seed_top": top,
         "enrich_all": ENRICH_ALL, "enrich_title_regex": ENRICH_TITLE_REGEX,
         "enrich_sample_mod": ENRICH_SAMPLE_MOD, "duration_minutes": DURATION_MINUTES,
+        "block_cooldown": BLOCK_COOLDOWN,
     }
 
 

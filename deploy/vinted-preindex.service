@@ -10,6 +10,7 @@ Group=preindex
 WorkingDirectory=/opt/vinted-realtime-monitor
 EnvironmentFile=/etc/vinted-preindex/env
 Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PGSSLMODE=disable
 ExecStart=/opt/vinted-realtime-monitor/.venv/bin/python /opt/vinted-realtime-monitor/capture.py
 Restart=on-failure
 RestartSec=15

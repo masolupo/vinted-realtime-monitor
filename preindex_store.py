@@ -152,7 +152,7 @@ class Store:
                         locked_until=now() + ($2::text || ' seconds')::interval,
                         updated_at=now()
                     WHERE item_id=$1
-                """, row["item_id"], lock_seconds)
+                """, row["item_id"], str(lock_seconds))
                 return row["item_id"]
 
     async def mark_enrichment_done(self, item_id: int) -> None:
@@ -171,7 +171,7 @@ class Store:
                                   ELSE now() + ($3::text || ' seconds')::interval END,
                 locked_until=NULL, last_error=$4, updated_at=now()
             WHERE item_id=$1
-        """, item_id, max_attempts, retry_seconds, error[:1000])
+        """, item_id, max_attempts, str(retry_seconds), error[:1000])
 
     async def save_snapshot(self, snapshot: dict[str, Any]) -> None:
         await self.pool.execute("""
