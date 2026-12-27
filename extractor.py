@@ -18,7 +18,7 @@ from random import randint
 
 from dotenv import load_dotenv
 
-from vinted import err, make_session
+from vinted import PROXY_URLS, err, make_session, proxy_label
 
 load_dotenv()
 
@@ -41,12 +41,13 @@ class Extractor:
     """One warmed session with its own cookies, retired after a handful of uses so no
     single IP is hammered into a ban."""
 
-    __slots__ = ("session", "used", "max_uses")
+    __slots__ = ("session", "used", "max_uses", "proxy_label")
 
-    def __init__(self, session):
+    def __init__(self, session, proxy_url):
         self.session = session
         self.used = 0
         self.max_uses = randint(MAX_USES_MIN, MAX_USES_MAX)
+        self.proxy_label = proxy_label(proxy_url)
 
     def spent(self):
         return self.used >= self.max_uses
@@ -58,8 +59,10 @@ class SessionFactory:
     retires it once it is spent or has errored — so an IP that gets banned heals
     automatically instead of killing the run."""
 
-    def __init__(self, target=SESSIONS, create_concurrency=CREATE_CONCURRENCY):
+    def __init__(self, target=SESSIONS, create_concurrency=CREATE_CONCURRENCY, proxies=None):
         self.target = target
+        self.proxies = list(PROXY_URLS if proxies is None else proxies)
+        self._next_proxy = 0
         self._idle = deque()    # Extractors available for checkout
         self._busy = 0          # Extractors currently checked out
         self._inflight = 0      # sessions currently warming up
@@ -73,10 +76,14 @@ class SessionFactory:
         return len(self._idle) + self._busy
 
     async def _spawn(self):
+        if not self.proxies:
+            return
+        proxy_url = self.proxies[self._next_proxy % len(self.proxies)]
+        self._next_proxy += 1
         async with self._sem:
-            session = await make_session()
+            session = await make_session(proxy_url)
         if session:
-            self._idle.append(Extractor(session))
+            self._idle.append(Extractor(session, proxy_url))
             self.created += 1
 
     async def prewarm(self, n):

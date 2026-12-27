@@ -8,9 +8,11 @@ extractor.py and the chase loop in monitor.py — build on these primitives.
 """
 
 import asyncio
+import json
 import os
 import sys
 from random import randint
+from urllib.parse import quote, urlsplit
 
 from curl_cffi.requests import AsyncSession
 from dotenv import load_dotenv
@@ -20,9 +22,62 @@ from dotenv import load_dotenv
 load_dotenv()
 
 DOMAIN = os.getenv("VINTED_DOMAIN", "www.vinted.it")
-PROXY = os.getenv("HTTP_PROXY") or os.getenv("PROXY")
 BASE = f"https://{DOMAIN}"
-CATALOG = f"{BASE}/api/v2/catalog/items?order=newest_first&per_page=96"
+
+
+def _normalise_proxy(value):
+    value = value.strip().strip('"').strip("'")
+    if not value:
+        return ""
+    if "://" in value:
+        return value
+    if "@" in value:
+        return "http://" + value
+    parts = value.split(":")
+    if len(parts) == 4:
+        host, port, username, password = parts
+        return f"http://{quote(username, safe='')}:{quote(password, safe='')}@{host}:{port}"
+    return "http://" + value
+
+
+def _load_proxy_urls():
+    values = []
+    raw = os.getenv("PROXY_URLS", "").strip()
+    if raw:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                values.extend(str(item) for item in parsed)
+            else:
+                values.append(str(parsed))
+        except json.JSONDecodeError:
+            values.extend(part for part in raw.replace("\n", ",").split(","))
+    proxy_file = os.getenv("PROXY_FILE", "").strip()
+    if proxy_file:
+        try:
+            with open(proxy_file, encoding="utf-8") as handle:
+                values.extend(handle.read().splitlines())
+        except OSError:
+            pass
+    if not values:
+        single = os.getenv("HTTP_PROXY") or os.getenv("PROXY") or ""
+        if single:
+            values.append(single)
+    return list(dict.fromkeys(value for item in values if (value := _normalise_proxy(item))))
+
+
+PROXY_URLS = _load_proxy_urls()
+PROXY = PROXY_URLS[0] if PROXY_URLS else ""
+
+
+def proxy_label(url):
+    """Return only host:port for logs/storage; never expose proxy credentials."""
+    try:
+        parsed = urlsplit(url)
+        host = parsed.hostname or "unknown"
+        return f"{host}:{parsed.port}" if parsed.port else host
+    except ValueError:
+        return "unknown"
 
 # Vinted is geo-partitioned: the Accept-Language header must match the domain's country,
 # or the endpoints answer in the wrong locale — or not at all. We derive it from the TLD
@@ -58,6 +113,21 @@ def accept_language(domain: str) -> str:
     return LANG_BY_TLD.get(tld, "en-US,en;q=0.9")
 
 
+def _api_base(domain):
+    return "https://api." + domain.removeprefix("www.")
+
+
+# The web search moved from /api/v2/catalog/items to this endpoint. It requires
+# the warmed anonymous cookie jar plus the web app's locale/app headers.
+CATALOG = f"{_api_base(DOMAIN)}/svc-catalogue/items?order=newest_first&per_page=96&page=1"
+CATALOG_HEADERS = {
+    "accept": "application/json",
+    "platform": "web",
+    "locale": accept_language(DOMAIN).split(",")[0],
+    "x-next-app": "marketplace-web",
+}
+
+
 # Default headers for every session — the locale follows the domain, not a fixed value.
 HEADERS = {"Accept-Language": accept_language(DOMAIN)}
 
@@ -79,18 +149,18 @@ def err(msg):
 def require_proxy():
     """A proxy is mandatory: hitting Vinted from your own IP gets it blocked fast.
     Stop with a clear message instead of burning the user's real address."""
-    if not PROXY:
+    if not PROXY_URLS:
         raise SystemExit(
             "No proxy configured. A proxy is REQUIRED — running this against your "
-            "own IP will get it blocked by Vinted. Set HTTP_PROXY in your .env "
-            "(copy .env.example), using an IP in the same country as VINTED_DOMAIN."
+            "own IP will get it blocked by Vinted. Set PROXY_URLS or PROXY_FILE "
+            "in your .env, using proxies in the same country as VINTED_DOMAIN."
         )
 
 
-async def make_session():
+async def make_session(proxy_url=None):
     """A TLS-impersonating session with warmed-up cookies. None if the proxy is dead."""
     for _ in range(5):
-        session = AsyncSession(impersonate="chrome", proxy=PROXY, headers=HEADERS)
+        session = AsyncSession(impersonate="chrome", proxy=proxy_url or PROXY, headers=HEADERS)
         try:
             r = await session.get(BASE, timeout=15)
             if r.status_code == 200:
@@ -113,6 +183,52 @@ def title_from_location(location: str) -> str:
     return parts[1].replace("-", " ") if len(parts) > 1 else ""
 
 
+def slug_from_location(location: str, item_id: int) -> str:
+    slug = location.rstrip("/").split("/")[-1]
+    prefix = f"{item_id}-"
+    return slug[len(prefix):] if slug.startswith(prefix) else ""
+
+
+async def probe_detailed(session, item_id):
+    """Like probe(), but return the HTTP evidence needed by the capture ledger."""
+    import time
+
+    started = time.monotonic()
+    try:
+        r = await session.get(
+            f"{BASE}/items/{item_id}", timeout=PROBE_TIMEOUT, allow_redirects=False,
+        )
+        duration_ms = int((time.monotonic() - started) * 1000)
+        status = r.status_code
+        location = r.headers.get("location") or r.headers.get("Location") or ""
+        if status in (301, 302, 307, 308):
+            return {
+                "outcome": "born", "http_status": status, "location": location,
+                "title": title_from_location(location),
+                "slug": slug_from_location(location, item_id),
+                "duration_ms": duration_ms, "error_code": None,
+            }
+        if status in (404, 410):
+            outcome = "absent"
+        elif status in (401, 403, 407, 429):
+            outcome = "blocked"
+        elif status >= 500:
+            outcome = "error"
+        else:
+            outcome = "unexpected"
+        return {
+            "outcome": outcome, "http_status": status, "location": location,
+            "title": "", "slug": "", "duration_ms": duration_ms,
+            "error_code": str(status) if outcome in ("blocked", "error") else None,
+        }
+    except Exception as error:
+        return {
+            "outcome": "error", "http_status": None, "location": "",
+            "title": "", "slug": "", "duration_ms": int((time.monotonic() - started) * 1000),
+            "error_code": "net",
+        }
+
+
 async def probe(session, item_id):
     """Return ('born', title) | ('absent', '') | ('error', reason).
 
@@ -120,16 +236,12 @@ async def probe(session, item_id):
     for a network/timeout exception) so callers can see *why* a probe failed — e.g. a
     burst of 403/429 means Vinted's anti-bot is throttling us, 'net' means the proxy is
     choking. Callers that only care about born/absent ignore it."""
-    try:
-        r = await session.get(f"{BASE}/items/{item_id}", timeout=PROBE_TIMEOUT, allow_redirects=False)
-        if r.status_code in (301, 302, 307, 308):
-            location = r.headers.get("location") or r.headers.get("Location") or ""
-            return "born", title_from_location(location)
-        if r.status_code == 404:
-            return "absent", ""
-        return "error", str(r.status_code)
-    except Exception:
-        return "error", "net"
+    detail = await probe_detailed(session, item_id)
+    if detail["outcome"] == "born":
+        return "born", detail["title"]
+    if detail["outcome"] == "absent":
+        return "absent", ""
+    return "error", str(detail["http_status"] or detail["error_code"] or "net")
 
 
 async def probe_settled(session, item_id, retries=PROBE_RETRIES):
@@ -165,7 +277,10 @@ async def _read_catalog_newest(session):
     frontier search is never seeded from an hours-old catalog page (which would send it
     climbing millions of ids to recover)."""
     try:
-        r = await session.get(f"{CATALOG}&_={randint(0, 2_000_000_000)}", timeout=8)
+        r = await session.get(
+            f"{CATALOG}&_={randint(0, 2_000_000_000)}",
+            headers=CATALOG_HEADERS, timeout=8,
+        )
         items = r.json().get("items")
         if items:
             return int(items[0]["id"])
