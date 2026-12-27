@@ -298,3 +298,40 @@ mass-scrape, spam, or automate purchases. Use responsibly and at your own risk.
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+## Pre-index capture service (`capture.py`)
+
+`capture.py` is the bounded experiment build used for the separate Postgres-backed
+capture. It keeps the item-ID frontier and time-based pending set, but:
+
+- uses a small session pool (`SESSIONS=8`, `CONCURRENCY=4` by default) and can load
+  several proxies from `PROXY_FILE` or `PROXY_URLS`
+- writes every probe outcome and an immutable first-seen row to a dedicated
+  Postgres database (`PREINDEX_DATABASE_URL`)
+- queues a full item-page snapshot for each new hit according to a selectable policy
+- runs a separate enrichment worker that stores raw HTML, every decoded JSON-LD
+  and React Server Components payload, and a normalized JSON view
+- can sample blocks with `SAMPLE_STRIDE` when proxy throughput is below the
+  global new-ID rate
+
+Apply [`preindex_migrations/001_capture.sql`](preindex_migrations/001_capture.sql)
+to that separate database, install `requirements.txt`, and run:
+
+```bash
+python capture.py
+```
+
+The startup seed is `SEED_ITEM_ID` or the highest stored detection; if neither
+exists, it reads the current `svc-catalogue/items` newest page. Unless
+`SKIP_FRONTIER_SEARCH=1`, it then uses item-page probes to locate the live
+frontier before sampling forward.
+
+Snapshot volume is a real constraint: a page is ~1.8 MB raw (~345 KB gzip).
+Set `ENRICH_ALL=1` only for a short sentinel run. For a longer sweep, use
+`ENRICH_TITLE_REGEX` (case-insensitive title/slug match) and/or
+`ENRICH_SAMPLE_MOD` (deterministic 1-in-N sample). Every detection is recorded,
+so the selection can be changed later without rescanning IDs.
+
+The upstream `monitor.py`, `latency.py` and `check.py` remain intact. Captured
+data is deliberately not connected to alerts, purchases or the Vintrack
+production database.

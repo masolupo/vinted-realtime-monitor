@@ -1,0 +1,27 @@
+[Unit]
+Description=Vinted pre-index item-ID frontier capture
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=preindex
+Group=preindex
+WorkingDirectory=/opt/vinted-realtime-monitor
+EnvironmentFile=/etc/vinted-preindex/env
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/vinted-realtime-monitor/.venv/bin/python /opt/vinted-realtime-monitor/capture.py
+Restart=on-failure
+RestartSec=15
+TimeoutStopSec=30
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target
