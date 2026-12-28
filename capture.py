@@ -49,6 +49,15 @@ ENRICH_POLL_SECONDS = float(os.getenv("ENRICH_POLL_SECONDS", "2"))
 ENRICH_MAX_ATTEMPTS = int(os.getenv("ENRICH_MAX_ATTEMPTS", "3"))
 ENRICH_RETRY_SECONDS = int(os.getenv("ENRICH_RETRY_SECONDS", "60"))
 BLOCK_COOLDOWN = float(os.getenv("BLOCK_COOLDOWN", "20"))
+RESYNC_ENABLED = os.getenv("RESYNC_ENABLED", "1") == "1"
+RESYNC_INTERVAL = float(os.getenv("RESYNC_INTERVAL", "60"))
+RESYNC_CATCHUP_INTERVAL = float(os.getenv("RESYNC_CATCHUP_INTERVAL", "15"))
+RESYNC_CATCHUP_FACTOR = max(1.0, float(os.getenv("RESYNC_CATCHUP_FACTOR", "2")))
+RESYNC_MAX_LOOKAHEAD = int(os.getenv("RESYNC_MAX_LOOKAHEAD", "8000"))
+RESYNC_PROBE_OFFSETS = tuple(
+    int(part) for part in os.getenv("RESYNC_PROBE_OFFSETS", "1,251,501").split(",")
+    if part.strip()
+) or (1,)
 ENRICH_ALL = os.getenv("ENRICH_ALL", "0") == "1"
 ENRICH_TITLE_REGEX = os.getenv("ENRICH_TITLE_REGEX", "").strip()
 ENRICH_SAMPLE_MOD = max(0, int(os.getenv("ENRICH_SAMPLE_MOD", "0")))
@@ -80,6 +89,11 @@ class Stats:
         self.sampled_ids = 0
         self.last_probe_ms = None
         self.started = time.monotonic()
+        self.lookahead = LOOKAHEAD
+        self.resync_checks = 0
+        self.resync_expands = 0
+        self.resync_clears = 0
+        self.resync_hard = 0
 
 
 def should_snapshot(item_id: int, title: str) -> bool:
@@ -126,10 +140,14 @@ def _attempt_outcome(detail):
 async def watch(factory, store, run_id, top, stop_event, deadline, stats):
     """Chase the sampled frontier, writing first-seen rows and all probe attempts."""
     sem = asyncio.Semaphore(max(1, CONCURRENCY))
-    lookahead = LOOKAHEAD
+    base_lookahead = max(1, LOOKAHEAD)
+    lookahead = base_lookahead
     pending = {}  # id -> [first_enrolled, last_probe, attempts]
     next_block = top // SAMPLE_STRIDE + 1
     blocked_until = 0.0
+    next_resync_check = (
+        time.monotonic() + RESYNC_INTERVAL if RESYNC_ENABLED else float("inf")
+    )
 
     async def probe_one(item_id, attempt_no):
         async with sem:
@@ -160,11 +178,132 @@ async def watch(factory, store, run_id, top, stop_event, deadline, stats):
                 "location": detail["location"],
             }
 
+    async def boundary_resync_check():
+        """Probe just beyond the base lookahead to detect that top has fallen behind."""
+        ids = [top + base_lookahead + offset for offset in RESYNC_PROBE_OFFSETS]
+        checks = await asyncio.gather(*(probe_one(item_id, 0) for item_id in ids))
+        await store.record_attempts([
+            {
+                "run_id": run_id, "item_id": result["item_id"],
+                "observed_at": result["observed_at"], "outcome": result["outcome"],
+                "http_status": result["http_status"], "elapsed_ms": result["duration_ms"],
+                "attempt_no": 0, "proxy_label": result["proxy_label"],
+                "error_code": result["error_code"],
+            }
+            for result in checks
+        ])
+        return checks
+
     while not stop_event.is_set() and (deadline is None or time.monotonic() < deadline):
         now = time.time()
         if now < blocked_until:
             await asyncio.sleep(min(5.0, blocked_until - now))
             continue
+
+        # Automatic frontier resync watchdog. Probe just outside the base lookahead;
+        # a born result means the sampled top has fallen behind. First try catching up by
+        # widening LOOKAHEAD (without dropping the pending set); only after the maximum
+        # is reached do we fall back to a hard frontier sweep that intentionally skips
+        # the gap, which is recorded in preindex_resync_events.
+        if RESYNC_ENABLED and time.monotonic() >= next_resync_check:
+            stats.resync_checks += 1
+            checks = await boundary_resync_check()
+            blocked_checks = sum(1 for r in checks if r["outcome"] == "blocked")
+            if blocked_checks:
+                blocked_until = max(blocked_until, time.time() + BLOCK_COOLDOWN)
+                log.warning("resync check blocked %d; cooling down %.0fs",
+                            blocked_checks, BLOCK_COOLDOWN)
+                next_resync_check = time.monotonic() + RESYNC_CATCHUP_INTERVAL
+                continue
+            born_checks = [r for r in checks if r["outcome"] == "born"]
+            if born_checks:
+                trigger = min(r["item_id"] for r in born_checks)
+                old_lookahead = lookahead
+                if lookahead < RESYNC_MAX_LOOKAHEAD:
+                    lookahead = min(
+                        RESYNC_MAX_LOOKAHEAD,
+                        max(lookahead + 1, int(lookahead * RESYNC_CATCHUP_FACTOR)),
+                    )
+                    stats.lookahead = lookahead
+                    stats.resync_expands += 1
+                    await store.record_resync_event(
+                        run_id, "catchup_expand", old_top=top, new_top=top,
+                        old_lookahead=old_lookahead, new_lookahead=lookahead,
+                        trigger_item_id=trigger,
+                        detail="boundary probe returned born",
+                    )
+                    log.warning(
+                        "resync drift: +%s is born; LOOKAHEAD %s -> %s",
+                        trigger, old_lookahead, lookahead,
+                    )
+                    next_resync_check = time.monotonic() + RESYNC_CATCHUP_INTERVAL
+                else:
+                    old_top = top
+                    try:
+                        from latency import sweep_frontier
+                        frontier = await sweep_frontier(factory, top)
+                    except Exception as error:
+                        log.warning("hard resync sweep failed: %s: %s",
+                                    error.__class__.__name__, str(error)[:200])
+                        await store.record_resync_event(
+                            run_id, "hard_resync_failed", old_top=old_top, new_top=old_top,
+                            old_lookahead=lookahead, new_lookahead=base_lookahead,
+                            trigger_item_id=trigger,
+                            detail=f"{error.__class__.__name__}: {str(error)[:300]}",
+                        )
+                        next_resync_check = time.monotonic() + RESYNC_INTERVAL
+                    else:
+                        new_top = max(top, int(frontier))
+                        old_lookahead = lookahead
+                        if new_top > top:
+                            skipped = new_top - old_top
+                            top = new_top
+                            stats.top = top
+                            pending.clear()
+                            next_block = top // SAMPLE_STRIDE + 1
+                            lookahead = base_lookahead
+                            stats.lookahead = lookahead
+                            stats.resync_hard += 1
+                            await store.record_resync_event(
+                                run_id, "hard_resync", old_top=old_top, new_top=new_top,
+                                old_lookahead=old_lookahead, new_lookahead=lookahead,
+                                skipped_count=skipped, trigger_item_id=trigger,
+                                detail="frontier sweep after max lookahead was exceeded",
+                            )
+                            log.warning(
+                                "HARD RESYNC top %s -> %s (skipped %s IDs); LOOKAHEAD -> %s",
+                                old_top, new_top, skipped, lookahead,
+                            )
+                        else:
+                            await store.record_resync_event(
+                                run_id, "hard_resync_failed", old_top=old_top, new_top=old_top,
+                                old_lookahead=old_lookahead, new_lookahead=base_lookahead,
+                                trigger_item_id=trigger,
+                                detail=f"sweep returned {frontier}; no progress",
+                            )
+                            log.warning("hard resync made no progress: frontier=%s", frontier)
+                        next_resync_check = time.monotonic() + RESYNC_INTERVAL
+                continue
+            if all(r["outcome"] == "absent" for r in checks):
+                if lookahead > base_lookahead:
+                    old_lookahead = lookahead
+                    lookahead = base_lookahead
+                    stats.lookahead = lookahead
+                    stats.resync_clears += 1
+                    await store.record_resync_event(
+                        run_id, "catchup_clear", old_top=top, new_top=top,
+                        old_lookahead=old_lookahead, new_lookahead=lookahead,
+                        detail="boundary probes absent; returned to base lookahead",
+                    )
+                    log.info("resync caught up; LOOKAHEAD %s -> %s",
+                             old_lookahead, lookahead)
+                next_resync_check = time.monotonic() + RESYNC_INTERVAL
+            else:
+                # No born result, but some probes were blocked/errored: inconclusive.
+                log.warning("resync check inconclusive; will retry")
+                next_resync_check = time.monotonic() + RESYNC_CATCHUP_INTERVAL
+            continue
+
         # Enroll one sampled ID per block. With SAMPLE_STRIDE=1 this is the original
         # contiguous loop. The first sample just above the horizon is allowed when the
         # pending set is empty, so a run of holes cannot stall the whole sampler.
@@ -274,10 +413,13 @@ async def heartbeat(stats, store, factory, enrich_factory, stop_event):
         try:
             queue = await store.queue_stats()
             log.info(
-                "top=%s pending=%s born=%s absent=%s blocked=%s error=%s gaveup=%s "
+                "top=%s lookahead=%s pending=%s born=%s absent=%s blocked=%s error=%s "
+                "gaveup=%s resync[c=%s e=%s clear=%s hard=%s] "
                 "detector_pool=%s/%s enrich_pool=%s/%s queue=%s",
-                stats.top, stats.pending, stats.born, stats.absent, stats.blocked,
-                stats.error, stats.gaveup, factory.live_count(), SESSIONS,
+                stats.top, stats.lookahead, stats.pending, stats.born, stats.absent, stats.blocked,
+                stats.error, stats.gaveup,
+                stats.resync_checks, stats.resync_expands, stats.resync_clears,
+                stats.resync_hard, factory.live_count(), SESSIONS,
                 enrich_factory.live_count(), ENRICH_SESSIONS, queue,
             )
         except Exception as error:
@@ -334,6 +476,11 @@ def _config(top):
         "enrich_all": ENRICH_ALL, "enrich_title_regex": ENRICH_TITLE_REGEX,
         "enrich_sample_mod": ENRICH_SAMPLE_MOD, "duration_minutes": DURATION_MINUTES,
         "block_cooldown": BLOCK_COOLDOWN,
+        "resync_enabled": RESYNC_ENABLED, "resync_interval": RESYNC_INTERVAL,
+        "resync_catchup_interval": RESYNC_CATCHUP_INTERVAL,
+        "resync_catchup_factor": RESYNC_CATCHUP_FACTOR,
+        "resync_max_lookahead": RESYNC_MAX_LOOKAHEAD,
+        "resync_probe_offsets": list(RESYNC_PROBE_OFFSETS),
     }
 
 
@@ -345,6 +492,8 @@ async def main():
         raise SystemExit("CONCURRENCY must not exceed SESSIONS")
     if SAMPLE_STRIDE < 1:
         raise SystemExit("SAMPLE_STRIDE must be at least 1")
+    if RESYNC_ENABLED and RESYNC_MAX_LOOKAHEAD < LOOKAHEAD:
+        raise SystemExit("RESYNC_MAX_LOOKAHEAD must be >= LOOKAHEAD")
 
     store = Store(PREINDEX_DATABASE_URL)
     await store.connect()
@@ -386,6 +535,11 @@ async def main():
             else:
                 top = seed
             log.info("frontier top=%s seed=%s stride=%s", top, seed, SAMPLE_STRIDE)
+            log.info(
+                "resync policy: enabled=%s interval=%ss catchup=%ss factor=%s max=%s",
+                RESYNC_ENABLED, RESYNC_INTERVAL, RESYNC_CATCHUP_INTERVAL,
+                RESYNC_CATCHUP_FACTOR, RESYNC_MAX_LOOKAHEAD,
+            )
             log.info(
                 "snapshot policy: all=%s title_regex=%r sample_mod=%s",
                 ENRICH_ALL, ENRICH_TITLE_REGEX, ENRICH_SAMPLE_MOD,

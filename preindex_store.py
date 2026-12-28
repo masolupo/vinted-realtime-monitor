@@ -83,8 +83,15 @@ class Store:
 
     async def latest_state_top(self) -> int | None:
         # Detection maximum is the highest sampled ID known to be live. Use it as the
-        # resume seed when there is no explicit SEED_ITEM_ID.
-        return await self.latest_detection_id()
+        # resume seed when there is no explicit SEED_ITEM_ID. A hard resync can move the
+        # anchor above the last sampled detection, so include those too.
+        return await self.pool.fetchval("""
+            SELECT greatest(
+                (SELECT max(item_id) FROM preindex_detections),
+                (SELECT max(new_top) FROM preindex_resync_events
+                 WHERE action='hard_resync' AND new_top IS NOT NULL)
+            )
+        """)
 
     async def count_detections(self) -> int:
         return await self.pool.fetchval("SELECT count(*) FROM preindex_detections")
@@ -101,6 +108,21 @@ class Store:
             row.get("http_status"), row.get("elapsed_ms"), row.get("attempt_no"),
             row.get("proxy_label"), row.get("error_code"),
         ) for row in rows])
+
+    async def record_resync_event(self, run_id: int, action: str,
+                                  old_top: int | None = None, new_top: int | None = None,
+                                  old_lookahead: int | None = None,
+                                  new_lookahead: int | None = None,
+                                  skipped_count: int = 0,
+                                  trigger_item_id: int | None = None,
+                                  detail: str = "") -> None:
+        await self.pool.execute("""
+            INSERT INTO preindex_resync_events
+              (run_id,action,old_top,new_top,old_lookahead,new_lookahead,
+               skipped_count,trigger_item_id,detail)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+        """, run_id, action, old_top, new_top, old_lookahead, new_lookahead,
+            skipped_count, trigger_item_id, detail[:1000])
 
     async def record_detection(self, detection: dict[str, Any], enqueue: bool = True) -> bool:
         """Insert the immutable first sighting. Return True only for the first one."""
